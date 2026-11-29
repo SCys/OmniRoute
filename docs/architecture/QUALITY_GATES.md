@@ -57,13 +57,34 @@ The `queue` label sends a PR to the Mergify queue (`.mergify.yml`). Mergify open
 a `mergify/merge-queue/` branch, CI runs the full selection there, and the original PR merges
 when `Gate / CI`, `Gate / Quality` and `Merge integrity (changelog + generated skills)` pass.
 
-Mergify writes its queue summary into the draft's description, and other apps can edit it too.
-A `pull_request` `edited` event on such a draft takes its own concurrency group
-(`-queue-edit-<run_id>`) so it cannot cancel the draft's real run, and it skips the gate and the
-matrix. Only `Merge integrity` still runs. The skipped gate job carries a different check name,
-because Mergify reads a skipped `Gate / CI` as a failed check and dequeues the PR.
-
 After a dequeue, a push does not always requeue the PR. Comment `@mergifyio queue` on it.
+
+### PR title/body edits and retargets
+
+`ci.yml`, `quality.yml` and `api-route-typecheck.yml` listen to the `pull_request` `edited`
+event, which GitHub sends for two different things:
+
+- **A base change** (a retarget, as at every release-freeze). The event carries
+  `changes.base`. The run validates the head on its new base exactly like a `synchronize`, in
+  the shared concurrency group, so it cancels the stale run on the old base.
+- **A title or body edit** (`changes.title` or `changes.body`, no `changes.base`). Bots make
+  several per pull request: Mergify writes its queue summary into its drafts, CodeRabbit its
+  summary, the Blacksmith app its footer. Such a run takes its own concurrency group
+  (`-metadata-edit-<run_id>`), so it cannot cancel the real run on the same head, and every
+  job is skipped, `Merge integrity` included. The run concludes `skipped`.
+
+An `edited` event that names neither change runs everything.
+
+A skipped job is named by its unevaluated `name:` expression, so each job whose check a
+consumer reads by name (`Gate / CI`, `Gate / Quality`, `Merge integrity (changelog + generated
+skills)`, `API Route Typecheck`) has an expression name. The skipped job of an edit run then
+never takes the required name, and the real run's check stays the newest of that name for the
+branch rules, Mergify and omni-queue. A skipped check with the required name would read as
+passed to the branch rules and as failed to Mergify, which dequeued #18961 on one (2026-11-04).
+omni-queue does not let a run that concluded `skipped` supersede the real runs
+on that head ([`docs/ops/OMNI_QUEUE.md`](../ops/OMNI_QUEUE.md#the-prs-own-gates-prchecksrequired)).
+The contract is pinned by `tests/unit/ci-mergify-candidate.test.mjs` and
+`tests/unit/merge-queue/workflows.test.mjs`.
 
 ### Retained evidence in the acceptance reducer
 
@@ -165,7 +186,7 @@ Runs on every PR to `main`. Blocks merge on failure.
 | `check:vitest-exclusions`         | Every Vitest exclusion names a tracking issue and appears in `config/quality/vitest-exclusions.json` (#13204)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Yes                                      |
 | `check:file-size`                 | Source files (`.ts`/`.tsx` in `src/`, `open-sse/`, `electron/`, `bin/`) stay within `cap` and test files (`*.test.ts(x)`) within `testCap`; files frozen in `file-size-baseline.json` (`frozen` / `testFrozen`) must not grow past their recorded size                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Yes                                      |
 | `check:error-helper`              | Error responses in executors/handlers use `buildErrorBody()` / `sanitizeErrorMessage()` (Hard Rule #12)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Yes                                      |
-| `check:migration-numbering`       | Migration file names: the old `001`–`241` series is frozen and new files are `YYYYMMDDHHMMSS_<description>.sql`. Against the PR base it rejects a removed migration, a renamed one without a compatibility entry, and an out-of-order or edited one whose final schema does not commute                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `check:migration-numbering`       | Migration file names: the old `001`–`241` series is frozen and new files are `YYYYMMDDHHMMSS_<description>.sql`. Against the PR base it rejects a removed migration, a renamed one without a compatibility entry, and an out-of-order or edited one whose final schema does not commute. Also runs in the husky pre-commit hook when the commit stages a file under `src/lib/db/migrations/` (names, duplicates and the frozen series only; the comparison with the base stays in CI — #20578)                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `check:public-creds`              | No literal OAuth `client_id`/`client_secret` or Firebase Web keys outside `publicCreds.ts` (Hard Rule #11)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Yes                                      |
 | `check:db-rules`                  | No raw SQL outside `src/lib/db/` modules; no barrel-imports from `localDb.ts` (Hard Rules #2/#5)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Yes                                      |
 | `check:known-symbols`             | Provider executors, routing strategies, and translators registered in their dispatch tables match the files on disk — no orphaned or undeclared symbols                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Yes                                      |
@@ -197,12 +218,13 @@ files showed 23 of them clean in the build program; sixteen of those surfaced ab
 
 ### Job: `quality-gate`
 
-Runs after `test-coverage`. Blocks merge on failure.
+Runs after `lint` (it reads the lint job's ESLint report), in parallel with the unit shards and
+`test-coverage`: it does not wait for coverage. Blocks merge on failure.
 
 | Script                       | Validates                                                                                                                                                   | Blocking                  |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| `quality:collect`            | Emits `quality-metrics.json` (ESLint warning count, coverage from merged shard report)                                                                      | Yes (upstream of ratchet) |
-| `quality:ratchet`            | Each metric in `quality-baseline.json` has not regressed (ESLint warnings ≤ baseline; coverage ≥ baseline)                                                  | Yes                       |
+| `quality:collect`            | Emits `quality-metrics.json` (ESLint warning/error counts from the lint job's report, OpenAPI and i18n UI coverage; no coverage report in this job)         | Yes (upstream of ratchet) |
+| `quality:ratchet`            | Each metric in `quality-baseline.json` except `coverage.*` has not regressed (`--allow-missing --except coverage.`; ESLint warnings ≤ baseline)             | Yes                       |
 | `check:duplication`          | Code duplication (jscpd@4) does not exceed baseline in `quality-baseline.json`                                                                              | Yes                       |
 | `check:complexity`           | File-level cyclomatic complexity does not exceed the cap (core ESLint `complexity` + `max-lines-per-function`)                                              | Yes                       |
 | `check:cognitive-complexity` | Cognitive complexity ratchet (`eslint-plugin-sonarjs`) — separate ESLint pass; CI runs both merged as the single `check:complexity-ratchets` step           | Yes                       |
@@ -211,6 +233,119 @@ Runs after `test-coverage`. Blocks merge on failure.
 | `check:type-coverage`        | Percent-typed ratchet (`type-coverage`) does not regress; largely subsumes `typecheck:noimplicit:core`                                                      | Yes                       |
 | `check:codeql-ratchet`       | Open CodeQL alert count does not regress (reads via `gh api`; graceful-skip without token) — refresh cadence and manual trigger: see "CodeQL ratchet" below | Yes                       |
 | `check:type-scale-ratchet`   | Kit type scale: sizes under 12 px and `font-bold` in `src/` only go down (`typeScaleSubFloorSizes`, `typeScaleFontBold`); also in the pre-commit hook       | Yes                       |
+
+#### The coverage ratchet runs in `test-coverage`
+
+The `coverage.*` metrics of `quality-baseline.json` are not judged in `quality-gate`. The
+`test-coverage` job ("Coverage") judges them itself, right after the step that builds the merged
+report (`coverage/coverage-summary.json`):
+
+```bash
+node scripts/quality/collect-metrics.mjs --only coverage.
+node scripts/quality/check-quality-ratchet.mjs --only coverage. --summary coverage/coverage-ratchet.md
+node scripts/quality/check-quality-ratchet.mjs --only coverage. --require-tighten
+```
+
+- `--only <prefix>` keeps the metrics whose name starts with the prefix, `--except <prefix>`
+  keeps every other metric (`scripts/quality/lib/metric-filter.mjs`). With `--only coverage.`
+  the collector reads the coverage summary and nothing else: no ESLint walk and no lint
+  artifact, so `test-coverage` does not depend on `lint`.
+- The run in `test-coverage` is strict: it has no `--allow-missing`, so a `coverage.*` metric of
+  the baseline that the report does not carry fails the job. A filter that selects no baseline
+  metric (a typo in the prefix) exits 2 instead of passing with zero metrics.
+- Every metric of the baseline is judged by exactly one of the two jobs;
+  `tests/unit/build/quality-ratchet-coverage-split.test.mjs` reads the baseline and `ci.yml` and
+  fails when the two slices overlap or leave a metric out.
+
+Why the split: `quality-gate` used to wait for `test-coverage` only to read the coverage
+summary, which put the whole job at the end of the CI critical path, and its `--allow-missing`
+turned an absent coverage report into a skipped coverage ratchet. The deterministic ratchets
+now run whatever happens to the unit shards or to the coverage job. A coverage regression fails
+the `test-coverage` job (check "Coverage"), no longer "Quality Ratchet".
+
+#### Shadow: coverage merged per shard
+
+The step that builds the merged report (`prepare-v8-coverage.mjs prepare`) verifies and folds
+every raw V8 file of the eight unit shards in the `test-coverage` job: about 37,500 files and
+84 GB per run. A second way to build the same aggregate runs next to it, in shadow, until it
+can replace it. The shadow runs on pull requests only (not on a branch named `omni-queue/**`):
+on a push, an omni-queue candidate, a `merge_group` or a dispatch none of its steps runs and no
+artifact of it is published or downloaded, so it costs the merge queue no time. On a pull
+request:
+
+- each `test-unit` shard, after it sealed and uploaded its raw artifact, folds that artifact
+  into one partial aggregate (`prepare-v8-coverage.mjs merge-shard`) and uploads it as
+  `coverage-partial-<attempt>-<shard>` (kept 3 days);
+- `test-coverage`, after the report, the coverage ratchet and its artifact upload, folds the
+  eight partials (`prepare-v8-coverage.mjs combine`), renders the same c8 report without
+  thresholds into `coverage-shadow/`, and compares the two with
+  `scripts/ci/compare-v8-coverage-shadow.mjs`.
+
+A shard merges its artifact with the admission, the verification and the fold `prepare` uses,
+and a partial is sealed in the layout of a raw artifact, so `combine` admits and verifies it the
+same way. Nothing reads the shadow: its five steps have `continue-on-error: true` and their own
+`timeout-minutes`, come last in their jobs, and a failure is a `Coverage shadow` warning with
+its reason. `tests/unit/build/ci-coverage-shadow.test.mjs` pins that and runs the steps end to
+end. On a pull request the `test-unit` job limit is 42 minutes instead of 35, to hold the two
+shard ceilings (4 and 2 minutes): the limit cancels the whole job, so the steps that decide keep
+the 35 they had. Every other event (a push, an omni-queue candidate, merge_group, a dispatch, the
+nightly observer) runs no shadow step and keeps 35.
+
+The branch noise allowance of the comparison (`KNOWN_ORDER_NOISE_SHARE`, 0.05% of the
+reference's branches) comes from one sample of 159 raw inputs, where reordering moved the branch
+count by up to 5 in 10,838. At full size it allows about 140 branches. Before the switch, measure
+the reference's own order noise at full size (the same inputs folded in a second order) and set
+the allowance from that measurement, not from the sample.
+
+The comparison is in the job summary and in the artifact `coverage-shadow-compare`
+(`coverage-shadow-compare.json`, kept 14 days). It reports:
+
+| Field                   | Meaning                                                                                                                    |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `totals`                | Statements, lines, functions and branches of each method (covered, total, percent) and the difference                      |
+| `offsets.functions`     | Functions compared, split into identical, same counts with another nesting, another granularity, different counts          |
+| `offsets.divergent`     | Scripts with a function whose execution count differs at some offset (up to 50)                                            |
+| `files.listed`          | Files whose report counters differ between the two reports (up to 50), with both values                                    |
+| `provenance.sameInputs` | Every partial names the sealed raw artifact (`manifest.json` hash) that `prepare` read for that shard                      |
+| `equivalent`            | Same inputs, scripts, functions and source maps; the same count at every offset; statements, lines and functions identical |
+| `acceptable`            | `equivalent`, and the branch totals differ by no more than the known order noise                                           |
+
+**Why the criterion is not "the same bytes".** The reference is one fold over the raw files of
+all shards, ordered by file name (process id and timestamp), and the merge library joins
+adjacent ranges of equal count at every step. How ranges end up nested therefore depends on the
+order in which samples meet, and c8 counts one branch per range. The reference itself moves
+with the order: reordering the same 159 real raw files changed its branch count by up to 5 in
+10,838, with statements, lines and functions unchanged. Merging per shard changes the order
+again. On those 159 files the two methods agreed on every statement, line and function and on
+the execution count at every offset of 12,895 functions; 28 functions nested their ranges
+differently, which moved branches from 6810/10838 to 6816/10844. What coverage measures is the
+count at each offset, so that is the criterion; the branch total is checked against the order
+noise, 0.05% of the reference's branch total. On that sample the difference sat at the bound (6
+of 6), so the first shadow runs are also what calibrates it.
+
+**Switching the job to the per-shard merge** is a separate change, made after at least 20
+pull-request CI runs in a row report `acceptable: true`. The evidence of a pull request holds
+for a candidate because this stretch of the pipeline is the same on both: the eight
+`test-unit` shards run the suite with raw V8 coverage and seal it with `pack`, and
+`test-coverage` selects the producers, runs `prepare` and renders the report with the same
+commands. What differs between the events lies outside it: the install cache, the lcov
+reporter, the job limits, and the runner pool of the shards when that is switched on (below).
+Two things must be solved in the switch and are out of the shadow's scope:
+
+- a partial carries no transform evidence, so `combine` refuses two shards that disagree on
+  the layout of one source instead of projecting one onto the other. Hosted runners check out
+  under one path, so shards there never disagree. When the repository variable that sends the
+  test shards of a pull request to the self-hosted slots is on, the shards run under different
+  paths, and the shadow of such a run ends in a `combine failed` warning instead of a
+  comparison;
+- the partial artifacts are not in the receipt `select-v8-coverage.mjs` writes: `combine`
+  follows the producers it chose (shard and attempt) and the comparison checks each partial
+  against the raw artifact `prepare` read, which stops existing once `prepare` is gone.
+
+One case is known to change execution counts: a function-level sample (no block detail) that
+carries a count. V8 reports functions without block detail only when they never ran, and none
+with a count appeared in 171 thousand real function samples; if it happens, `equivalent` is
+false and `offsets.divergent` names the script.
 
 ### Job: `quality-extended`
 
@@ -240,7 +375,7 @@ Runs on every PR to `main`. Blocks merge on failure.
 | ↳ `check:docs-sync`            | CHANGELOG / OpenAPI version consistency; release mode also the 66 `llm.txt` mirrors and translated CHANGELOG sections (PR mode: mirrors agree)    | Yes                        |
 | ↳ `check:docs-counts`          | Counts in prose (provider count, migration count, etc.). Two modes: `pr` on feature PRs, `release` elsewhere — see "Derived values" below         | Yes                        |
 | ↳ `check:env-doc-sync`         | Every env var in `.env.example` is documented in a docs table, and vice versa                                                                     | Yes                        |
-| ↳ `check:deprecated-versions`  | No deprecated version strings in docs                                                                                                             | Yes                        |
+| ↳ `check:deprecated-versions`  | Flags versions explicitly attributed to OmniRoute (3.6.x and earlier). Ignores dates.                                                             | Only with `--strict`       |
 | ↳ `check:doc-links`            | Internal markdown links in docs resolve to real files (`[text]`/`(path)` form)                                                                    | Yes                        |
 | ↳ `check:fabricated-docs`      | Routes, env vars, CLI commands, hook names, and file paths cited in docs exist in the codebase. Hard gate via `--strict`; soft-fail without flag. | Yes (via `--strict` in CI) |
 | `check:cli-i18n`               | CLI `t()` keys exist in `bin/cli/locales/en.json` (both modes); pt-BR / zh-CN / zh-TW parity with `en.json` in release mode only                  | Yes                        |
@@ -371,8 +506,8 @@ The commands behind it:
   the live tree. Exit 2 when the facts cannot be collected.
 - `npm run release:refresh-derived` (`scripts/release/refresh-derived.mjs`) recomputes the derived
   files in one pass, in this order (step ids for `--only=`): `provider-reference`
-  (`docs/reference/PROVIDER_REFERENCE.md`), `facts` (the snapshot), `numbers` (the counts gate's
-  rewrite plan applied to the docs, then carried to their `docs/i18n/` mirrors),
+  (`docs/reference/PROVIDER_REFERENCE.md`), `facts` (the snapshot), `docker-pulls`, `numbers`
+  (the counts gate's rewrite plan applied to the docs, then carried to their `docs/i18n/` mirrors),
   `readme-diagrams`, `skills` (generated `SKILL.md`), `e2e-timings` (skipped until the tree
   ships `syncE2eTimings`), `ui-keys` (prunes keys `en.json` dropped and, with
   `--rewritten-since=<ref>` — default `origin/main` — re-queues English values rewritten since
@@ -385,7 +520,10 @@ The commands behind it:
   `changelog` step is opt-in (`--with-changelog`, release profile only). `--profile=nightly`
   never touches a version claim. With `-- --check` it writes nothing and exits 1 when any file
   would change or a managed value needs a manual edit (listing both); exit 2 on an
-  infrastructure failure. `--json` prints the result as JSON.
+  infrastructure failure. `--json` prints the result as JSON. The `docker-pulls` step sums the
+  pull counts of `diegosouzapw/omniroute` and `cheaperinference/omniroute` on Docker Hub and writes
+  the formatted badge to `docs/badges/docker-pulls.json`. The step is skipped in `--check`, and
+  the refresh continues with any existing badge file intact if a Docker Hub request fails.
 - `docs/reference/derived-facts.json` is the snapshot of the facts the last refresh used. Only
   the refresh writes it. The README SVG generators read it, and PR-time unit tests compare the
   committed docs and generated files with it — never with the live code. The suite's single
@@ -627,7 +765,9 @@ for now (their tools do not produce a per-file diff cheaply) — candidates for 
 
 The ratchet engine (`scripts/quality/check-quality-ratchet.mjs`) reads `quality-baseline.json`
 and compares it against the freshly collected `quality-metrics.json`. Any metric that regresses
-beyond its epsilon fails the build.
+beyond its epsilon fails the build. In `ci.yml` the engine runs twice, on disjoint slices of the
+baseline: `--only coverage.` in `test-coverage` and `--except coverage.` in `quality-gate` (see
+[The coverage ratchet runs in `test-coverage`](#the-coverage-ratchet-runs-in-test-coverage)).
 
 Current tracked metrics:
 
@@ -657,7 +797,7 @@ passes; a regression fails in both modes. During the velocity phase it is adviso
 ### CodeQL ratchet: refresh cadence and manual trigger
 
 `check:codeql-ratchet` reads **repo state, refreshed on a schedule — not per PR.**
-`gh api repos/diegosouzapw/OmniRoute/code-scanning/default-setup` reports
+`gh api repos/cheaper-inference/OmniRoute/code-scanning/default-setup` reports
 `state: configured`, `schedule: weekly`: GitHub's default-setup scan, not a per-push
 analysis. Consequence: after a PR that FIXES alerts merges, the ratchet keeps reading
 the old, higher count until the next scheduled scan runs — so it reports a regression
