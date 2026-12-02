@@ -18,6 +18,14 @@ on:
           - "runner-base"
           - "runner-web"
           - "runner-cli"
+      use_turbopack:
+        description: "Use Turbopack bundler (1=Turbopack, 0=Webpack fallback)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "0"
 
 # Fork-only GHCR publish. Keep this file out of upstream feature PRs.
 concurrency:
@@ -72,16 +80,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Warm dependency layers cache
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: builder-deps
-          platforms: ${{ matrix.platform }}
-          outputs: type=cacheonly
-          cache-from: type=gha,scope=deps-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=deps-${{ matrix.arch }},ignore-error=true
-
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v6
@@ -92,12 +90,12 @@ jobs:
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           tags: ${{ steps.image.outputs.name }}
           cache-from: |
+            type=registry,ref=${{ steps.image.outputs.name }}:buildcache-${{ matrix.arch }}
             type=gha,scope=deps-${{ matrix.arch }}
-            type=gha,scope=docker-${{ matrix.arch }}
-          cache-to: type=gha,mode=min,scope=docker-${{ matrix.arch }},ignore-error=true
+          cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
           build-args: |
             OMNIROUTE_BUILD_MEMORY_MB=8192
-            OMNIROUTE_USE_TURBOPACK=0
+            OMNIROUTE_USE_TURBOPACK=${{ github.event_name == 'workflow_dispatch' && inputs.use_turbopack || '1' }}
 
       - name: Export digest
         run: |
@@ -121,14 +119,18 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Checkout repository
+      - name: Checkout package.json for version metadata
         uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            package.json
+          sparse-checkout-cone-mode: false
 
       - name: Extract build metadata (version, sha, date)
         id: vars
         run: |
           VERSION=$(node -p "require('./package.json').version" 2>/dev/null || echo "latest")
-          SHORT_SHA=$(git rev-parse --short HEAD)
+          SHORT_SHA="${GITHUB_SHA:0:7}"
           BUILD_DATE=$(date -u +'%Y%m%d')
           IMAGE_NAME="ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
