@@ -19,13 +19,13 @@ on:
           - "runner-web"
           - "runner-cli"
       use_turbopack:
-        description: "Use Turbopack bundler (1=Turbopack, 0=Webpack fallback)"
+        description: "Use Turbopack bundler (0=Webpack default for 16GiB runners, 1=Turbopack)"
         required: false
-        default: "1"
+        default: "0"
         type: choice
         options:
-          - "1"
           - "0"
+          - "1"
 
 # Fork-only GHCR publish. Keep this file out of upstream feature PRs.
 concurrency:
@@ -95,7 +95,7 @@ jobs:
           cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
           build-args: |
             OMNIROUTE_BUILD_MEMORY_MB=8192
-            OMNIROUTE_USE_TURBOPACK=${{ github.event_name == 'workflow_dispatch' && inputs.use_turbopack || '1' }}
+            OMNIROUTE_USE_TURBOPACK=${{ github.event_name == 'workflow_dispatch' && inputs.use_turbopack || '0' }}
 
       - name: Export digest
         run: |
