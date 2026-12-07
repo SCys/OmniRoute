@@ -1,0 +1,282 @@
+name: Fork Docker image (GHCR)
+
+# Fork-only build. Publishes ghcr.io/<this fork>/omniroute for every push to
+# main/a release branch, and on manual dispatch.
+#
+# Why this exists next to docker-publish.yml:
+#   - docker-publish.yml names the upstream registries (diegosouzapw/omniroute and
+#     ghcr.io/cheaper-inference/omniroute) and logs in to Docker Hub, so on a fork
+#     it cannot push anywhere.
+#   - It also skips every release branch except the repository's default one, so
+#     pushes to a newer release/vX.Y.Z never start a build there.
+# The guard below turns this file into a no-op in cheaper-inference/OmniRoute;
+# keep it out of upstream PRs.
+
+on:
+  push:
+    branches:
+      - main
+      - "release/v*"
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or SHA to build (default: the dispatched ref)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-fork-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Resolve image metadata
+    if: github.repository != 'cheaper-inference/OmniRoute'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      version: ${{ steps.meta.outputs.version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref || github.ref) || github.sha }}
+
+      # GHCR rejects uppercase repository names, and GITHUB_REPOSITORY keeps the
+      # owner's casing (SCys/OmniRoute), so lowercase it once here.
+      - name: Resolve image, version and commit
+        id: meta
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          IMAGE="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
+          if ! printf '%s' "$VERSION" | grep -qE '^[A-Za-z0-9._-]+$'; then
+            echo "::error::Refusing to use unsafe version tag: $VERSION"
+            exit 1
+          fi
+
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          {
+            printf 'image=%s\n' "$IMAGE"
+            printf 'version=%s\n' "$VERSION"
+            printf 'short_sha=%s\n' "$SHORT_SHA"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building $IMAGE:$VERSION (sha $SHORT_SHA)"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref || github.ref) || github.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Webpack on both arches: Turbopack hit TurbopackInternalError on the
+      # amd64 Docker build upstream and the Dockerfile documents webpack as the
+      # image escape hatch (OMNIROUTE_USE_TURBOPACK=0). 12288 MB is the heap the
+      # upstream publishes validated on a 16 GB hosted runner.
+      - name: Build and push base image by digest
+        id: build-base
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: runner-base
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            OMNIROUTE_USE_TURBOPACK=0
+            OMNIROUTE_BUILD_MEMORY_MB=12288
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha,scope=docker-fork-base-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-fork-base-${{ matrix.arch }},mode=max,ignore-error=true
+
+      - name: Build and push web image by digest
+        id: build-web
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: runner-web
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            OMNIROUTE_USE_TURBOPACK=0
+            OMNIROUTE_BUILD_MEMORY_MB=12288
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          tags: ${{ env.IMAGE }}
+          # runner-web extends runner-base: reuse this run's base layers too.
+          cache-from: |
+            type=gha,scope=docker-fork-web-${{ matrix.arch }}
+            type=gha,scope=docker-fork-base-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-fork-web-${{ matrix.arch }},mode=max,ignore-error=true
+
+      - name: Export digests
+        env:
+          DIGEST_BASE: ${{ steps.build-base.outputs.digest }}
+          DIGEST_WEB: ${{ steps.build-web.outputs.digest }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/digests
+          mkdir -p /tmp/digests/base /tmp/digests/web
+          touch "/tmp/digests/base/${DIGEST_BASE#sha256:}"
+          touch "/tmp/digests/web/${DIGEST_WEB#sha256:}"
+
+      - name: Upload base digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digests-base-${{ matrix.arch }}
+          path: /tmp/digests/base/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload web digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digests-web-${{ matrix.arch }}
+          path: /tmp/digests/web/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish multi-arch manifests
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+    steps:
+      - name: Download base digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: digests-base-*
+          path: /tmp/digests/base
+          merge-multiple: true
+
+      - name: Download web digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: digests-web-*
+          path: /tmp/digests/web
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifests
+        run: |
+          set -euo pipefail
+
+          create_manifest() {
+            local suffix="$1" dir="$2"
+            local refs=()
+            while IFS= read -r digest_file; do
+              refs+=("${IMAGE}@sha256:$(basename "$digest_file")")
+            done < <(find "$dir" -type f | sort)
+            if [ "${#refs[@]}" -ne 2 ]; then
+              echo "::error::Expected exactly 2 digests in $dir, found ${#refs[@]}"
+              exit 1
+            fi
+            docker buildx imagetools create \
+              -t "${IMAGE}:${VERSION}${suffix}" \
+              -t "${IMAGE}:${SHORT_SHA}${suffix}" \
+              -t "${IMAGE}:latest${suffix}" \
+              "${refs[@]}"
+          }
+
+          create_manifest "" /tmp/digests/base
+          create_manifest "-web" /tmp/digests/web
+
+      - name: Smoke-test the published image
+        run: |
+          set -euo pipefail
+          image="${IMAGE}:${VERSION}"
+          container="omniroute-smoke-${GITHUB_RUN_ID}"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+
+          docker pull "$image"
+          docker run --detach --name "$container" "$image"
+
+          for _ in $(seq 1 60); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' "$container" 2>/dev/null || echo missing)"
+            if [ "$status" = "healthy" ]; then
+              echo "Container reported healthy."
+              docker rm -f "$container" >/dev/null 2>&1 || true
+              exit 0
+            fi
+            if [ "$status" = "unhealthy" ] || [ "$(docker inspect --format '{{.State.Status}}' "$container" 2>/dev/null)" = "exited" ]; then
+              echo "::error::Container became $status"
+              docker logs "$container"
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "::error::Container did not become healthy within 300 s"
+          docker logs "$container"
+          exit 1
+
+      - name: Summarize
+        run: |
+          {
+            printf '\n### Fork Docker image\n\n'
+            printf -- '- Image: `%s`\n' "$IMAGE"
+            printf -- '- Tags: `%s`, `%s`, `latest`\n' "$VERSION" "$SHORT_SHA"
+            printf -- '- Web tags: `%s-web`, `%s-web`, `latest-web`\n' "$VERSION" "$SHORT_SHA"
+            printf -- '- Platforms: linux/amd64, linux/arm64\n'
+          } >> "$GITHUB_STEP_SUMMARY"
