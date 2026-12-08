@@ -139,6 +139,7 @@ const ConfigSchema = z
         secondSignal: z.boolean().optional(),
         elimination: z.boolean().optional(),
         suspectFirst: z.boolean().optional(),
+        rootHint: z.union([z.boolean(), z.literal("shadow")]).optional(),
         // optional: minutes between the full reads that let a stacked chain grow (none: no such read)
         stackReadMinutes: z.number().int().min(1).optional(),
       })
@@ -205,13 +206,27 @@ const ConfigSchema = z
       )
   )
   // a preflight tests a PR alone, without the PRs it depends on
-  .refine((c) => !c.preflight || c.preflight.enabled === false || c.dependsOn !== true);
+  .refine((c) => !c.preflight || c.preflight.enabled === false || c.dependsOn !== true)
+  .refine((c) => c.parallel?.elimination !== true || c.landing.mode === "merge-ff");
 
 test("the shipped config passes the Zod schema and the runtime validator", () => {
   const parsed = ConfigSchema.safeParse(raw);
   assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues ?? []));
   assert.deepEqual(validateConfig(raw), { ok: true, config: raw, errors: [] });
   assert.equal(loadConfig().label, "omni-queue");
+});
+
+test("culprit by elimination requires merge-ff landings", () => {
+  const config = clone();
+  config.landing.mode = "squash-api";
+  config.localConflictCheck = false;
+  config.parallel.elimination = true;
+  assert.deepEqual(validateConfig(config).errors, [
+    'parallel.elimination: needs landing.mode "merge-ff"',
+  ]);
+
+  config.parallel.elimination = false;
+  assert.equal(validateConfig(config).ok, true);
 });
 
 test("the shipped config writes the preflight block, every key at its default", () => {
@@ -880,10 +895,16 @@ const MUTATIONS = {
     c.landing.signing = "none";
     delete c.landing.identity;
   },
-  // localConflictCheck (shipped on) needs merge-ff: a squash-api landing goes without it.
+  // Both localConflictCheck and parallel.elimination require merge-ff.
   "valid: squash-api landing": (c) => {
     c.landing.mode = "squash-api";
     c.localConflictCheck = false;
+    c.parallel.elimination = false;
+  },
+  "invalid: squash-api with parallel elimination": (c) => {
+    c.landing.mode = "squash-api";
+    c.localConflictCheck = false;
+    c.parallel.elimination = true;
   },
   "valid: app actor without identity": (c) => {
     c.landing.actor = "app";
@@ -1008,4 +1029,25 @@ for (const [name, mutate] of Object.entries(MUTATIONS)) {
 
 test("non-object configs are rejected", () => {
   for (const value of [null, [], "x", 1]) assert.equal(validateConfig(value).ok, false);
+});
+
+test("parallel.rootHint accepts false, shadow or true and needs prefixes above one when enabled", () => {
+  for (const rootHint of [false, "shadow", true]) {
+    const result = validateConfig({ ...raw, parallel: { prefixes: 3, rootHint } });
+    assert.equal(result.ok, true);
+    assert.equal(result.config.parallel.rootHint, rootHint);
+  }
+  assert.equal(validateConfig({ ...raw, parallel: { prefixes: 1, rootHint: false } }).ok, true);
+  for (const rootHint of ["shadow", true]) {
+    assert.match(
+      validateConfig({ ...raw, parallel: { prefixes: 1, rootHint } }).errors.join(),
+      /parallel.rootHint.*prefixes/
+    );
+  }
+  for (const rootHint of ["true", 0, null]) {
+    assert.match(
+      validateConfig({ ...raw, parallel: { prefixes: 3, rootHint } }).errors.join(),
+      /parallel.rootHint.*expected/
+    );
+  }
 });
