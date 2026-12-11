@@ -106,7 +106,11 @@ import {
   resolveRequestMemoryOwnerId,
   runMemoryExtractionGate,
 } from "./chatCore/memoryExtraction.ts";
-import { checkResourcePressureGuard } from "../utils/resourcePressure.ts";
+import { resolveRequestPriorityClass } from "../utils/requestPriority.ts";
+import {
+  checkResourcePressureGuard,
+  recordBackgroundPressureShed,
+} from "../utils/resourcePressure.ts";
 import { normalizeHeaders } from "../utils/headers.ts";
 import { resolveChatCoreRequestFormat } from "./chatCore/requestFormat.ts";
 import { getRegisteredDotHooshModelResolver } from "../utils/registeredDotHooshModelResolver.ts";
@@ -114,6 +118,10 @@ import { resolveChatCoreTargetFormat } from "./chatCore/targetFormat.ts";
 import { resolveOmniGlyphTransport } from "../services/compression/imageTransportPolicy.ts";
 import { usesClaudeBridge } from "./chatCore/agentRouterProtocol.ts";
 import { normalizeUpstreamRequestParams } from "./chatCore/upstreamRequestParams.ts";
+import {
+  getComboFirstOutputHook,
+  shouldStreamUpstreamForFirstOutput,
+} from "../services/combo/nonStreamFirstOutput.ts";
 import { injectSystemPromptPreTranslation } from "../services/systemPrompt.ts";
 import { takeUpstreamOnlyMarker } from "../services/combo/requestPersistence.ts";
 import { applyCustomSystemPrompt } from "./chatCore/customSystemPrompt.ts";
@@ -292,6 +300,9 @@ import {
   normalizeGeminiPromptCacheMode,
   shouldPreserveCacheControl,
   clientSentHonoredCacheControl,
+  claimCacheControlDropWarning,
+  countCacheControlMarkers,
+  providerHonorsOpenAIFormatCacheControl,
   resolveConnectionCacheOverride,
 } from "../utils/cacheControlPolicy.ts";
 import { getCachedSettings } from "@/lib/db/readCache";
@@ -390,6 +401,17 @@ import { incrementTokenUsage, isTpmExhausted } from "../services/geminiRateLimit
  * the whole destructure to a typed object.
  */
 type VideoBridgeLogParam = { observed: boolean; redaction: VideoBridgeLogRedactionEntry[] } | null;
+
+function checkDirectChatPressure() {
+  try {
+    const priority = resolveRequestPriorityClass();
+    const guard = checkResourcePressureGuard(priority);
+    if (guard && priority === "background") recordBackgroundPressureShed();
+    return guard;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -601,14 +623,8 @@ async function handleChatCoreInner({
     getCanonicalLockProvider(String(provider)),
     resilienceSettings
   );
-  if (!skipResourcePressureGuard) {
-    try {
-      const pressureGuard = checkResourcePressureGuard();
-      if (pressureGuard) return pressureGuard;
-    } catch {
-      /* fail open */
-    }
-  }
+  const pressureGuard = skipResourcePressureGuard ? null : checkDirectChatPressure();
+  if (pressureGuard) return pressureGuard;
   // Per-request model-routing metadata (first extracted slice of the request-setup phase).
   const { apiFormat, customModelTargetFormat, requestedModel } = resolveChatCoreRequestSetup(
     modelInfo,
@@ -2463,8 +2479,20 @@ async function handleChatCoreInner({
   // / an empty body. Force the upstream request to stream even when the client
   // wants JSON; the non-streaming branch below accumulates the SSE and converts
   // it back to JSON (same mechanism already used for Claude-Code-compatible
-  // providers via isClaudeCodeCompatible).
-  const upstreamStream = stream || isClaudeCodeCompatible || providerRequiresStreaming;
+  // providers via isClaudeCodeCompatible). A non-streamed combo target streams too, so its
+  // first output can stop the per-target timer (combo/nonStreamFirstOutput.ts).
+  const comboFirstOutput = getComboFirstOutputHook(clientRawRequest);
+  // Each account attempt of a combo target passes here: a replacement attempt after the previous
+  // account already produced output is held to the target budget again.
+  comboFirstOutput?.onAttemptStart?.();
+  const streamForFirstOutput = shouldStreamUpstreamForFirstOutput({
+    stream,
+    upstreamStream: stream || isClaudeCodeCompatible || providerRequiresStreaming,
+    targetFormat,
+    onFirstOutput: comboFirstOutput,
+  });
+  const upstreamStream =
+    stream || isClaudeCodeCompatible || providerRequiresStreaming || streamForFirstOutput;
   let ccSessionId: string | null = null;
   const stripTypes = getStripTypesForProviderModel(provider || "", model || "");
 
@@ -2504,6 +2532,14 @@ async function handleChatCoreInner({
       `Preserving client cache_control (client=${userAgent?.substring(0, 20)}, combo=${isCombo}, strategy=${comboStrategy}, provider=${provider})`
     );
   }
+
+  const stripsOpenAIFormatCacheControl =
+    targetFormat === FORMATS.OPENAI &&
+    !providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride, model);
+  const clientCacheControlCount =
+    log?.warn && (!preserveCacheControl || stripsOpenAIFormatCacheControl)
+      ? countCacheControlMarkers(body)
+      : 0;
 
   // extractSystemMessagesToBody + normalizeClaudeUpstreamMessages extracted to
   // chatCore/claudeUpstreamMessages.ts (#3501); bind `log` once so the call sites stay byte-identical.
@@ -2697,6 +2733,20 @@ async function handleChatCoreInner({
     return result;
   }
 
+  if (clientCacheControlCount > 0) {
+    // On the regular Claude translation path, managed breakpoints replace client markers.
+    const usesManagedClaudeMarkers =
+      targetFormat === FORMATS.CLAUDE && !isClaudePassthrough && !isClaudeCodeCompatible;
+    const preservedCount = usesManagedClaudeMarkers ? 0 : countCacheControlMarkers(translatedBody);
+    const droppedCount = clientCacheControlCount - preservedCount;
+    if (droppedCount > 0 && claimCacheControlDropWarning(`${provider}/${effectiveModel}`)) {
+      log?.warn?.(
+        "CACHE",
+        `Stripped ${droppedCount} client cache_control markers for ${provider}/${effectiveModel}. For upstreams that accept OpenAI-format markers, set providerSpecificData.cache.cacheControlPassthrough="openai-format" and enable client cache preservation.`
+      );
+    }
+  }
+
   // The latest OmniGlyph release has protocol-native OpenAI transforms. Run
   // the deferred stage only after translation so Chat/Responses receives the
   // exact provider wire shape (and so a source→target conversion never embeds
@@ -2807,6 +2857,8 @@ async function handleChatCoreInner({
       | undefined,
     log,
   });
+  // Anthropic picks streaming from the body, not the Accept header.
+  if (streamForFirstOutput) translatedBody.stream = true;
 
   // Resolve executor with optional upstream proxy routing. The native / cliproxyapi / dario /
   // fallback modes and the #6339 per-connection override live in chatCore/executorProxy.ts.
@@ -2975,6 +3027,7 @@ async function handleChatCoreInner({
     toolDisclosure,
     upstreamStream,
     userAgent,
+    onUpstreamFirstOutput: comboFirstOutput?.onFirstOutput ?? null,
   };
   // The pre-decomposition inline executeProviderRequest closed over the LIVE
   // `translatedBody` binding: every mid-flight rebinding (pipeline wire update,
