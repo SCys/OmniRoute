@@ -17,6 +17,7 @@ import {
   normalizeAppearancePalette,
 } from "@/shared/constants/appearancePalette";
 import AccountEmailVisibilitySetting from "./AccountEmailVisibilitySetting";
+import CustomCssSetting from "./CustomCssSetting";
 import DisplayTimeZoneSetting from "./DisplayTimeZoneSetting";
 import SavedNumberInput from "./SavedNumberInput";
 
@@ -224,6 +225,8 @@ export default function AppearanceTab() {
             ))}
           </RadioGroup>
         </div>
+
+        <CustomCssSetting />
 
         <div className="pt-4 border-t border-border">
           <div className="mb-3">

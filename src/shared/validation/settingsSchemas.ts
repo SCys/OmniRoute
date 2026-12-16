@@ -15,6 +15,7 @@ import {
   PROXY_BULK_IMPORT_LIMIT_MAX,
   PROXY_BULK_IMPORT_LIMIT_MIN,
 } from "@/shared/constants/proxyBulkImport";
+import { CUSTOM_CSS_MAX_LENGTH } from "@/shared/constants/customCss";
 import { HIDEABLE_SIDEBAR_GROUP_IDS } from "@/shared/constants/sidebarGroupVisibility";
 import { HIDEABLE_SIDEBAR_ITEM_IDS, SIDEBAR_SECTIONS } from "@/shared/constants/sidebarVisibility";
 import { ACCOUNT_FALLBACK_STRATEGY_VALUES } from "@/shared/constants/routingStrategies";
@@ -242,6 +243,7 @@ export const updateSettingsSchema = z.object({
   oidcInferenceDefaultKeyGroupId: z.string().max(100).nullable().optional(),
   enableSocks5Proxy: z.boolean().optional(),
   instanceName: z.string().max(100).optional(),
+  customCss: z.string().max(CUSTOM_CSS_MAX_LENGTH).optional(),
   customLogoUrl: z.string().max(2000).optional(),
   customLogoBase64: z.string().max(100000).optional(),
   customFaviconUrl: z.string().max(2000).optional(),

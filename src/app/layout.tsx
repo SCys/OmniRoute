@@ -1,4 +1,5 @@
 import "./globals.css";
+import { CustomCssStyle } from "@/shared/components/CustomCssStyle";
 import { ThemeProvider } from "@/shared/components/ThemeProvider";
 import { NextIntlClientProvider } from "next-intl";
 import { getMessages, getLocale } from "next-intl/server";
@@ -148,6 +149,7 @@ export default async function RootLayout({ children }) {
         {/* Theme + palette before paint (light/dark and Editions/Classic from the persisted
             `theme` store), so the first frame already has the stored look. */}
         <script dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
+        <CustomCssStyle />
       </head>
       {/* No skip link here: its #main-content target exists only in the dashboard shell, which
           renders its own skip link as the first tab stop (F4). */}
