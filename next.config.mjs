@@ -36,8 +36,8 @@ const contentSecurityPolicy = [
   "frame-ancestors 'none'",
   "form-action 'self'",
   scriptSrc,
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' https://fonts.gstatic.com data:",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.iscys.com",
+  "font-src 'self' https://fonts.gstatic.com https://cdn.iscys.com data:",
   "img-src 'self' data: blob: https:",
   "media-src 'self' data: blob:",
   // `ws:` is permitted scheme-wide (mirroring the bare `wss:` already allowed) so the
