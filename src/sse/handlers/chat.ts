@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { getComboPreflightModelInfo } from "./chat/comboPreflightModelInfo.ts";
 import { requiresQoderHttpTransport } from "@omniroute/open-sse/services/qoderCapabilities";
 import { randomUUID } from "crypto";
@@ -426,6 +427,25 @@ async function handleChatImplementation(...args: Parameters<typeof handleAdmitte
   return runWithConnectionSlot(signal, () => handleAdmittedChat(...args), log);
 }
 
+const chatPromptSchema = z
+  .union([z.string(), z.array(z.string())])
+  .transform((prompt) => (Array.isArray(prompt) ? prompt.join("\n") : prompt))
+  .pipe(z.string().min(1));
+
+export function normalizeChatPrompt(
+  body: Record<string, unknown>
+): Record<string, unknown> | Response {
+  if (!("prompt" in body) || "messages" in body || "input" in body) return body;
+
+  const { prompt, ...rest } = body;
+  const parsed = chatPromptSchema.safeParse(prompt);
+  if (!parsed.success) {
+    return errorResponse(HTTP_STATUS.BAD_REQUEST, "prompt: Expected a non-empty string");
+  }
+
+  return { ...rest, messages: [{ role: "user", content: parsed.data }] };
+}
+
 async function handleAdmittedChat(
   request: any,
   clientRawRequest: any = null,
@@ -463,6 +483,21 @@ async function handleAdmittedChat(
   const url = new URL(request.url);
   if (isOllamaChatEndpoint(url.pathname)) {
     body = translateOllamaChatRequest(body as Record<string, unknown>);
+  }
+
+  if ("prompt" in body && /\/chat\/completions\/?$/i.test(new URL(request.url).pathname)) {
+    const normalized = normalizeChatPrompt(body);
+    if (normalized instanceof Response) {
+      return logHandlerRejection(normalized, {
+        path: new URL(request.url).pathname,
+        model: typeof body?.model === "string" && body.model ? body.model : "-",
+        requestBody: body,
+        apiKeyId: null,
+        apiKeyName: null,
+        correlationId: reqId,
+      });
+    }
+    body = normalized;
   }
 
   const sourceFormat = detectFormatFromUrl(body, request.url);
@@ -761,7 +796,7 @@ async function handleAdmittedChat(
   // T04: client-provided external session header has priority over generated fingerprint.
   const externalSessionId = extractExternalSessionId(request.headers);
   const sessionId = externalSessionId || generateStableSessionId(body);
-  const sessionAffinityKey = extractSessionAffinityKey(body, request.headers) || sessionId;
+  const unscopedSessionAffinityKey = extractSessionAffinityKey(body, request.headers) || sessionId;
   const requestedConnectionId = request.headers.get("x-omniroute-connection")?.trim() || null;
   if (sessionId) {
     touchSession(sessionId);
@@ -787,6 +822,13 @@ async function handleAdmittedChat(
     });
   }
   const apiKeyInfo = policy.apiKeyInfo;
+  // Two API keys can send the same session value (a shared header, or the same first message).
+  // Scope the pin to the calling key so one key never reuses or replaces another key's pin.
+  // Requests without an API key keep the plain key.
+  const sessionAffinityKey =
+    unscopedSessionAffinityKey && apiKeyInfo?.id
+      ? `${unscopedSessionAffinityKey}#${apiKeyInfo.id}`
+      : unscopedSessionAffinityKey;
   // Policy resolves the effective credential: for an OIDC bearer this is the
   // shadow-key secret, not the raw JWT that resolveClientApiKey() returned.
   // Downstream per-target authorization must evaluate the shadow key's groups.
