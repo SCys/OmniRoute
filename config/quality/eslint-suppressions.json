@@ -948,11 +948,6 @@
       "count": 1
     }
   },
-  "src/app/api/v1/images/generations/route.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "src/app/api/v1/messages/count_tokens/route.ts": {
     "no-restricted-imports": {
       "count": 1
@@ -1596,11 +1591,6 @@
       "count": 8
     }
   },
-  "src/sse/handlers/chatHelpers.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 2
-    }
-  },
   "tests/benchmarks/pipeline-accuracy.test.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 2
@@ -1930,11 +1920,6 @@
     }
   },
   "tests/integration/traffic-inspector-error-sanitization.test.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
-  "tests/integration/upstream-cli-smoke.int.test.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 1
     }
@@ -3345,11 +3330,6 @@
       "count": 1
     }
   },
-  "tests/unit/field-400-downgrade.test.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "tests/unit/file-expiration-policy.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 1
@@ -3980,9 +3960,6 @@
   "tests/unit/proxy-registry.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 54
-    },
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
     }
   },
   "tests/unit/proxy-resolution-status-filter.test.ts": {
