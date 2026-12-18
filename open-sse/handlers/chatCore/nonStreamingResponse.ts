@@ -5,6 +5,10 @@ import type { HttpAttemptSelection } from "../../utils/providerHttpAttempts.ts";
  * deps, and the values the barrel reads afterwards leave through carry.
  */
 
+import {
+  formatDroppedRequestFields,
+  getDroppedRequestFields,
+} from "../../utils/droppedRequestFields.ts";
 import { isUnpricedMeteredCost, meteredBudgetCost } from "@/lib/usage/meteredBudgetPolicy";
 import { isRegisteredFeatureFlagEnabled } from "../../utils/registeredFeatureFlag.ts";
 import { readCpaAuthIndex, toFailureUsageAggregate } from "./failureUsage.ts";
@@ -417,6 +421,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
       customToolNames,
       requestToolIdentityMap,
       reasoningCacheScope,
+      reasoningCacheModel: model,
       reasoningReplayHistory,
       videoTranscriptSensitive: videoBridgeObserved,
       clientHeaders: clientRawRequest?.headers ?? null,
@@ -704,6 +709,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
               customToolNames,
               requestToolIdentityMap: followUpFinalized.requestToolIdentityMap,
               reasoningCacheScope,
+              reasoningCacheModel: model,
               reasoningReplayHistory,
               videoTranscriptSensitive: videoBridgeObserved,
               clientHeaders: clientRawRequest?.headers ?? null,
@@ -1296,6 +1302,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
       estimatedCost,
       requestId: skillRequestId,
       compressionResponseMeta,
+      droppedFields: formatDroppedRequestFields(getDroppedRequestFields(providerResponse)),
       comboStrategy,
       fallbackAttempts,
       sourceFormat,
