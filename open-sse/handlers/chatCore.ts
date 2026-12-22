@@ -24,6 +24,8 @@ import {
 } from "./chatCore/failureUsage.ts";
 import { buildRequestTranslationErrorResult } from "./chatCore/requestTranslationError.ts";
 import {
+  bodyForContextEstimate,
+  contextMessagesForEstimate,
   estimateCalibratedFinalInputTokens,
   estimateFinalInputTokenBreakdown,
   estimateFinalInputTokenBreakdownAsync,
@@ -363,6 +365,11 @@ import {
 } from "../services/rateLimitManager.ts";
 import { isKimiCapacityObservation, isKimiCoding } from "../services/kimiConcurrency.ts";
 import { markBlocked as markAccountSemaphoreBlocked } from "../services/accountSemaphore.ts";
+import { isFreeQuotaExhausted403 } from "../services/accountFallback/creditExhaustionSignals.ts";
+import {
+  isAnthropicCreditProvider,
+  isAnthropicUsageLimitWithReset,
+} from "../services/accountFallback/anthropicAccountCredit.ts";
 import {
   getCanonicalLockProvider,
   hasPerModelQuota,
@@ -402,6 +409,7 @@ import type {
   CompressionResult,
 } from "../services/compression/types.ts";
 import {
+  detectCachingContext,
   mustKeepAutomaticPrefixHistoryVerbatim,
   shouldPreserveCachedHistory,
   type CachingDetectionContext,
@@ -626,6 +634,10 @@ function adoptRefreshedCodexCredentials({
   Object.assign(credentials, newCredentials);
   return passive ? "passive" : "committed";
 }
+
+// Claude clients of these providers get the web-search fallback run non-streaming and replayed
+// as SSE (see the fallback block in handleChatCoreInner): Cursor, and GitHub Copilot (#20121).
+const CLAUDE_SEARCH_REPLAY_PROVIDERS: ReadonlySet<string> = new Set(["cursor", "github"]);
 
 /** Process a chat request through admission, translation, dispatch, and response handling. */
 
@@ -1191,13 +1203,13 @@ async function handleChatCoreInner({
     body = bodyWithWebSearchFallback as typeof body;
     // Server-side web-search execution cannot be injected into an arbitrary
     // client SSE stream (streaming interception is not implemented — #9725), so
-    // Responses clients and Claude clients on Cursor must execute the internal
+    // Responses clients and Claude clients on Cursor and GitHub Copilot must execute the internal
     // search loop non-streaming, then replay the final response as client-native
     // SSE. Otherwise the client receives an undeclared omniroute_web_search call
     // instead of the search result and final answer.
     if (
       (sourceFormat === FORMATS.OPENAI_RESPONSES ||
-        (provider === "cursor" && sourceFormat === FORMATS.CLAUDE)) &&
+        (CLAUDE_SEARCH_REPLAY_PROVIDERS.has(provider) && sourceFormat === FORMATS.CLAUDE)) &&
       (body as Record<string, unknown>).stream === true
     ) {
       clientRequestedResponsesStream = true;
@@ -1640,6 +1652,7 @@ async function handleChatCoreInner({
   const compressionBody = body
     ? adaptBodyForCompression(body as Record<string, unknown>).body
     : null;
+  const omitKiroThinking = sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.KIRO;
   const allMessages = compressionBody?.messages || body?.contents || body?.request?.contents || [];
   let cavemanOutputModeApplied = false;
   let cavemanOutputModeIntensity: string | null = null;
@@ -1701,8 +1714,9 @@ async function handleChatCoreInner({
   // Strict model proofs cannot invoke auxiliary compression providers or prewarmers.
   // This trusted in-process fence is never accepted from a client header/body.
   if (!validationExecutorFence && body && Array.isArray(allMessages) && allMessages.length > 0) {
-    let estimatedTokens = await estimateTokensOffload(allMessages, () =>
-      estimateTokens(allMessages)
+    const countedMessages = contextMessagesForEstimate(allMessages, omitKiroThinking);
+    let estimatedTokens = await estimateTokensOffload(countedMessages, () =>
+      estimateTokens(countedMessages)
     );
     const compressionSettingsResult = await resolveCompressionSettings(log);
     const compressionSettings: CompressionConfig | null = compressionSettingsResult.settings;
@@ -1912,18 +1926,19 @@ async function handleChatCoreInner({
         apiKeyInfo?.compressionEngines,
         compressionHeader
       );
+      const cacheCtx: CachingDetectionContext = {
+        provider,
+        targetFormat,
+        model: effectiveModel,
+        geminiPromptCacheMode: isScopedGeminiCacheTarget ? geminiPromptCacheMode : null,
+        connectionCacheOverride,
+      };
       const planBeforeOutputTransform = keyCompressionPlan ?? selectCompressionPlan(
         config,
         compressionComboKey,
         estimatedTokens,
         body as Record<string, unknown>,
-        {
-          provider,
-          targetFormat,
-          model: effectiveModel,
-          geminiPromptCacheMode: isScopedGeminiCacheTarget ? geminiPromptCacheMode : null,
-          connectionCacheOverride,
-        },
+        cacheCtx,
         namedCombos,
         compressionHeader
       );
@@ -1980,24 +1995,35 @@ async function handleChatCoreInner({
           if (selection.length > 0) {
             const { applyOutputStyles, resolveOutputStyleLanguage } =
               await import("../services/compression/outputStyles/apply.ts");
+            const { isCachingProvider, hasCacheControl } = detectCachingContext(body, cacheCtx);
+            const outputStyleOptions = {
+              autoClarity: config.cavemanOutputMode?.autoClarity,
+              cacheStableDecision: config.cavemanOutputMode?.cacheStableDecision === true,
+              preserveCachePrefix: isCachingProvider || hasCacheControl,
+              sourceFormat,
+            };
             const outputStyleLanguage = resolveOutputStyleLanguage(
               config.languageConfig,
-              body as Parameters<typeof resolveOutputStyleLanguage>[1]
+              body as Parameters<typeof resolveOutputStyleLanguage>[1],
+              outputStyleOptions
             );
             outputStyleResult = applyOutputStyles(
               body as Parameters<typeof applyOutputStyles>[0],
               selection,
               outputStyleLanguage,
-              { autoClarity: config.cavemanOutputMode?.autoClarity }
+              outputStyleOptions
             );
             if (outputStyleResult.applied) {
               body = outputStyleResult.body as typeof body;
               cavemanOutputModeApplied = true;
               cavemanOutputModeIntensity =
                 outputStyleResult.appliedStyles?.map((s) => `${s.id}:${s.level}`).join(",") ?? null;
-              estimatedTokens = await estimateTokensOffload(
+              const styledMessages = contextMessagesForEstimate(
                 body?.messages ?? body?.input ?? [],
-                () => estimateTokens(body?.messages ?? body?.input ?? [])
+                omitKiroThinking
+              );
+              estimatedTokens = await estimateTokensOffload(styledMessages, () =>
+                estimateTokens(styledMessages)
               );
               log?.debug?.("COMPRESSION", "Output styles applied");
             } else if (
@@ -2038,13 +2064,7 @@ async function handleChatCoreInner({
         compressionComboKey,
         estimatedTokens,
         compressionInputBody,
-        {
-          provider,
-          targetFormat,
-          model: effectiveModel,
-          geminiPromptCacheMode: isScopedGeminiCacheTarget ? geminiPromptCacheMode : null,
-          connectionCacheOverride,
-        },
+        cacheCtx,
         namedCombos,
         compressionHeader,
         {
@@ -2097,13 +2117,6 @@ async function handleChatCoreInner({
         // #3890: in a caching context, never compress the system prompt (cacheable prefix)
         // even if the operator disabled preserveSystemPrompt — honors the cache-aware flag
         // that compression planning can only partially apply via the mode string.
-        const cacheCtx: CachingDetectionContext = {
-          provider,
-          targetFormat,
-          model: effectiveModel,
-          geminiPromptCacheMode: isScopedGeminiCacheTarget ? geminiPromptCacheMode : null,
-          connectionCacheOverride,
-        };
         const compressionConfig = resolveCacheAwareConfig(config, compressionInputBody, cacheCtx);
         const preserveRawPrefixOnMiss = mustKeepAutomaticPrefixHistoryVerbatim(
           compressionInputBody,
@@ -2211,7 +2224,14 @@ async function handleChatCoreInner({
           }
           if (result.compressed) {
             body = result.body as typeof body;
+            // The compressor measures the whole body, including thinking Kiro discards.
             estimatedTokens = result.stats.compressedTokens;
+            if (omitKiroThinking) {
+              const keptMessages = contextMessagesForEstimate(body.messages, true);
+              estimatedTokens = await estimateTokensOffload(keptMessages, () =>
+                estimateTokens(keptMessages)
+              );
+            }
             tokensCompressed = Math.max(
               0,
               result.stats.originalTokens - result.stats.compressedTokens
@@ -2509,7 +2529,7 @@ async function handleChatCoreInner({
   // calibrated guard total, and the last-resort compaction log below all read
   // the same numbers, so the full-body scan runs once instead of three times.
   let finalInputBreakdown = await estimateFinalInputTokenBreakdownAsync(
-    body as Record<string, unknown> | null | undefined,
+    bodyForContextEstimate(body as Record<string, unknown> | null | undefined, omitKiroThinking),
     targetFormat
   );
   // #14931: scaled by the learned actual/estimated ratio (factor 1.0 cold).
@@ -2569,7 +2589,10 @@ async function handleChatCoreInner({
         maxTokens: Math.max(1, lastResortCeiling - finalInputBreakdown.tools - 1),
         fits: (candidate) => {
           const restored = restoreCached(candidate);
-          const breakdown = estimateFinalInputTokenBreakdown(restored, targetFormat);
+          const breakdown = estimateFinalInputTokenBreakdown(
+            bodyForContextEstimate(restored, omitKiroThinking),
+            targetFormat
+          );
           return (
             estimateCalibratedFinalInputTokens(restored, provider, effectiveModel, breakdown) <
             lastResortCeiling
@@ -2580,7 +2603,7 @@ async function handleChatCoreInner({
       if (!cachedResult.compressed) break;
       body = restoreCached(cachedResult.body);
       finalInputBreakdown = await estimateFinalInputTokenBreakdownAsync(
-        body as Record<string, unknown>,
+        bodyForContextEstimate(body as Record<string, unknown>, omitKiroThinking),
         targetFormat
       );
       finalEstimatedInputTokens = estimateCalibratedFinalInputTokens(
@@ -2663,7 +2686,7 @@ async function handleChatCoreInner({
         })
       : lastResortResult.body;
     finalInputBreakdown = await estimateFinalInputTokenBreakdownAsync(
-      body as Record<string, unknown>,
+      bodyForContextEstimate(body as Record<string, unknown>, omitKiroThinking),
       targetFormat
     );
     finalEstimatedInputTokens = estimateCalibratedFinalInputTokens(
@@ -3891,6 +3914,39 @@ async function handleChatCoreInner({
               });
               console.warn(
                 `[provider] Node ${errorConnectionId} rate limited on one key (${statusCode}) -- extra keys eligible, keeping connection active`
+              );
+            } else if (isFreeQuotaExhausted403(statusCode, provider, message)) {
+              // #21440: with no eligible extra key, a free-quota 403 locks only the model on every
+              // listed provider, including one without per-model quota (siliconflow): nothing in
+              // it shows the quota is the account's, so it never parks the connection as
+              // credits_exhausted. An opted-out connection gets no lock (#2997).
+              const lockMetadata = { lastError: persistentMessage, errorCode: statusCode };
+              lockModel(provider, errorConnectionId, model, "quota_exhausted", quotaCooldownMs, lockMetadata);
+              if (targetModel && targetModel !== model) {
+                lockModel(provider, errorConnectionId, targetModel, "quota_exhausted", quotaCooldownMs, lockMetadata);
+              }
+              const lockNote = isConnectionCoolingDisabled(errorConnectionId)
+                ? "cooling opted out, no model lock"
+                : `model locked for ${Math.ceil(quotaCooldownMs / 1000)}s`;
+              console.warn(
+                `[provider] Node ${errorConnectionId} free quota exhausted (${statusCode}) for ${targetModel} -- ${lockNote}, connection stays active`
+              );
+            } else if (
+              statusCode === 400 &&
+              isAnthropicCreditProvider(provider) &&
+              isAnthropicUsageLimitWithReset(message)
+            ) {
+              // #21440: an Anthropic 400 usage limit with a "regain access on" date is a timed
+              // pause, not exhausted credit. Leave the connection out of credits_exhausted so
+              // markAccountUnavailable cools it until that date (shouldParkCreditsExhausted
+              // applies the same rule to the terminal status).
+              await updateProviderConnection(errorConnectionId, {
+                lastErrorType: errorType,
+                lastError: persistentMessage,
+                errorCode: statusCode,
+              });
+              console.warn(
+                `[provider] Node ${errorConnectionId} usage limit reached (${statusCode}) -- waiting for the regain-access date, connection not parked`
               );
             } else {
               await writeTerminalStatus(
